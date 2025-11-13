@@ -1,0 +1,382 @@
+/**
+ * collab-app.js
+ * Single-file collaborative editor prototype.
+ *
+ * Run:
+ * 1. npm init -y
+ * 2. npm install express ws yjs mongodb jsonwebtoken uuid body-parser
+ * 3. node collab-app.js
+ *
+ * Then open http://localhost:4000/ in multiple tabs.
+ *
+ * NOTE: This is a prototype for learning / testing. For production, add TLS, proper auth, clustering (Redis),
+ * stronger persistence, rate-limiting, and security hardening.
+ */
+
+require('dotenv').config && require('dotenv').config();
+const express = require('express');
+const http = require('http');
+const WebSocket = require('ws');
+const Y = require('yjs');
+const { MongoClient } = require('mongodb');
+const jwt = require('jsonwebtoken');
+const { v4: uuidv4 } = require('uuid');
+const bodyParser = require('body-parser');
+
+const PORT = process.env.PORT || 4000;
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/collab';
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_secret';
+const SNAPSHOT_INTERVAL_MS = parseInt(process.env.SNAPSHOT_INTERVAL_MS || '5000');
+const MAX_OP_LOG_AGE_MS = parseInt(process.env.MAX_OP_LOG_AGE_MS || (24*60*60*1000).toString());
+
+/* --- Express app to serve client and simple API --- */
+const app = express();
+app.use(bodyParser.json());
+
+app.post('/api/create-doc', (req, res) => {
+  // issue a short-lived token that includes docId & role. In production, check user identity & ACLs.
+  const docId = req.body.docId || uuidv4();
+  const role = req.body.role || 'owner';
+  const name = req.body.name || 'owner';
+  const token = jwt.sign({ docId, role, name }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ docId, token });
+});
+
+app.get('/', (req, res) => {
+  // serve a single-page client (React + Yjs via CDN)
+  res.setHeader('Content-Type', 'text/html');
+  res.send(clientHtml());
+});
+
+app.get('/health', (req, res) => res.json({ ok: true, ts: Date.now() }));
+
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+
+/* --- MongoDB setup & in-memory doc store --- */
+(async () => {
+  const mongo = new MongoClient(MONGODB_URI, { useUnifiedTopology: true });
+  await mongo.connect();
+  const db = mongo.db();
+  const docsCollection = db.collection('documents');
+  const opsCollection = db.collection('oplogs');
+  console.log('Connected to MongoDB');
+
+  // docs map: docId -> { ydoc, clients:Set(ws), awareness:Map, saveTimer }
+  const docs = new Map();
+
+  async function loadOrCreateDoc(docId) {
+    if (docs.has(docId)) return docs.get(docId).ydoc;
+    const ydoc = new Y.Doc();
+    const docState = { ydoc, clients: new Set(), awareness: new Map(), lastSaved: Date.now() };
+
+    // load latest snapshot if exists
+    const snapshot = await docsCollection.findOne({ docId }, { sort: { savedAt: -1 } });
+    if (snapshot && snapshot.state) {
+      try {
+        const buf = Buffer.from(snapshot.state, 'base64');
+        Y.applyUpdate(ydoc, buf);
+        console.log(`Loaded snapshot for ${docId}`);
+      } catch (e) {
+        console.error('snapshot apply failed', e);
+      }
+    }
+
+    docState.saveTimer = setInterval(async () => {
+      try {
+        const state = Y.encodeStateAsUpdate(ydoc);
+        await docsCollection.insertOne({ docId, state: state.toString('base64'), savedAt: new Date() });
+        const cutoff = new Date(Date.now() - MAX_OP_LOG_AGE_MS);
+        await opsCollection.deleteMany({ docId, ts: { $lt: cutoff } });
+        docState.lastSaved = Date.now();
+      } catch (e) {
+        console.error('snapshot save error', e);
+      }
+    }, SNAPSHOT_INTERVAL_MS);
+
+    docs.set(docId, docState);
+    return ydoc;
+  }
+
+  function broadcastUpdate(docId, senderWs, updateBuf) {
+    const docState = docs.get(docId);
+    if (!docState) return;
+    const msg = JSON.stringify({ type: 'update', payload: updateBuf.toString('base64') });
+    for (const ws of docState.clients) {
+      if (ws !== senderWs && ws.readyState === WebSocket.OPEN) {
+        safeSend(ws, msg);
+      }
+    }
+  }
+
+  function broadcastAwareness(docId, originWs, awarenessState) {
+    const docState = docs.get(docId);
+    if (!docState) return;
+    const msg = JSON.stringify({ type: 'awareness', payload: awarenessState });
+    for (const ws of docState.clients) {
+      if (ws !== originWs && ws.readyState === WebSocket.OPEN) safeSend(ws, msg);
+    }
+  }
+
+  function safeSend(ws, message) {
+    try {
+      ws.send(message);
+    } catch (e) {
+      ws._sendQueue = ws._sendQueue || [];
+      ws._sendQueue.push(message);
+    }
+  }
+  setInterval(() => {
+    for (const client of wss.clients) {
+      if (client._sendQueue && client._sendQueue.length && client.readyState === WebSocket.OPEN) {
+        while (client._sendQueue.length) {
+          try { client.send(client._sendQueue.shift()); } catch (e) { break; }
+        }
+      }
+    }
+  }, 200);
+
+  /* --- WebSocket connection handling --- */
+  wss.on('connection', async (ws, req) => {
+    // Read token & docId from query
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const token = url.searchParams.get('token') || url.searchParams.get('jwt');
+    const docId = url.searchParams.get('docId') || url.searchParams.get('room');
+    if (!token || !docId) {
+      ws.send(JSON.stringify({ type: 'error', msg: 'Missing token or docId' }));
+      ws.close();
+      return;
+    }
+
+    let payload;
+    try { payload = jwt.verify(token, JWT_SECRET); } catch (e) {
+      ws.send(JSON.stringify({ type: 'error', msg: 'Invalid token' }));
+      ws.close();
+      return;
+    }
+
+    const role = payload.role || 'viewer';
+    const name = payload.name || 'unknown';
+    const clientId = uuidv4();
+    ws._meta = { docId, role, clientId, name };
+
+    const ydoc = await loadOrCreateDoc(docId);
+    const docState = docs.get(docId);
+    docState.clients.add(ws);
+
+    // send initial state
+    const init = Y.encodeStateAsUpdate(ydoc);
+    safeSend(ws, JSON.stringify({ type: 'init', payload: init.toString('base64'), clientId }));
+
+    // announce presence
+    broadcastAwareness(docId, ws, { type: 'join', clientId, name, role, ts: Date.now() });
+
+    ws.on('message', async (message) => {
+      let msg;
+      try { msg = JSON.parse(message); } catch (e) {
+        safeSend(ws, JSON.stringify({ type: 'error', msg: 'Invalid JSON' })); return;
+      }
+
+      if (msg.type === 'update' && msg.payload) {
+        try {
+          const updateBuf = Buffer.from(msg.payload, 'base64');
+          Y.applyUpdate(ydoc, updateBuf);
+          await opsCollection.insertOne({ docId, ts: new Date(), op: msg.payload, clientId: ws._meta.clientId, meta: { name, role } });
+          broadcastUpdate(docId, ws, updateBuf);
+          safeSend(ws, JSON.stringify({ type: 'ack', ts: Date.now() }));
+        } catch (e) {
+          console.error('apply update failed', e);
+          safeSend(ws, JSON.stringify({ type: 'error', msg: 'apply-update-failed' }));
+        }
+      } else if (msg.type === 'awareness') {
+        const awarenessState = { clientId: ws._meta.clientId, name, state: msg.payload, ts: Date.now() };
+        docState.awareness.set(ws._meta.clientId, awarenessState);
+        broadcastAwareness(docId, ws, awarenessState);
+      } else if (msg.type === 'request-history') {
+        const q = { docId };
+        if (msg.sinceTs) q.ts = { $gte: new Date(msg.sinceTs) };
+        const ops = await opsCollection.find(q).sort({ ts: 1 }).limit(200).toArray();
+        safeSend(ws, JSON.stringify({ type: 'history', ops: ops.map(op => ({ ts: op.ts, op: op.op, clientId: op.clientId })) }));
+      } else if (msg.type === 'ping') {
+        safeSend(ws, JSON.stringify({ type: 'pong', ts: Date.now() }));
+      } else {
+        safeSend(ws, JSON.stringify({ type: 'error', msg: 'unknown-type' }));
+      }
+    });
+
+    ws.on('close', () => {
+      const ds = docs.get(docId);
+      if (ds) {
+        ds.clients.delete(ws);
+        ds.awareness.delete(ws._meta.clientId);
+        broadcastAwareness(docId, ws, { type: 'leave', clientId: ws._meta.clientId, ts: Date.now() });
+        if (ds.clients.size === 0) {
+          // optionally GC: keep doc in memory for quick rejoin
+          // clearInterval(ds.saveTimer); // if you wanted to GC fully
+        }
+      }
+    });
+  });
+
+  server.listen(PORT, () => {
+    console.log(`Server started at http://localhost:${PORT}`);
+  });
+})();
+
+/* --- Minimal client HTML served by this file (React + Yjs via CDN) --- */
+function clientHtml() {
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Collab Editor — Single-file</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body{font-family:Arial;margin:0;padding:0}
+    header{background:#0b5; padding:10px;color:#fff;display:flex;justify-content:space-between;align-items:center}
+    main{display:flex;height:calc(100vh - 56px)}
+    #editor{flex:1;padding:12px;border-right:1px solid #ddd}
+    textarea{width:100%;height:100%;font-family:monospace;font-size:14px}
+    #sidebar{width:300px;padding:12px;background:#f7f7f7}
+    .presence-item{padding:6px 0;border-bottom:1px dashed #eee}
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/yjs@13.9.15/dist/yjs.js"></script>
+
+  <script>
+  (function(){
+    const e = React.createElement;
+    const { useState, useRef, useEffect } = React;
+
+    function App(){
+      const [connected, setConnected] = useState(false);
+      const [messages, setMessages] = useState([]);
+      const [presence, setPresence] = useState([]);
+      const [userName, setUserName] = useState('User' + Math.floor(Math.random()*1000));
+      const [docId, setDocId] = useState('');
+      const [token, setToken] = useState('');
+      const wsRef = useRef(null);
+      const ydocRef = useRef(null);
+      const textRef = useRef(null);
+      const pending = useRef([]);
+
+      function pushMsg(m){ setMessages(prev => [...prev, {ts: Date.now(), text: m}].slice(-200)); }
+
+      async function createAndJoin(){
+        try {
+          const res = await fetch('/api/create-doc', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ name: userName }) });
+          const j = await res.json();
+          setDocId(j.docId); setToken(j.token);
+          openWs(j.docId, j.token);
+        } catch (e) { pushMsg('create-doc failed: '+e.message) }
+      }
+
+      function openWs(dId, t){
+        const url = (location.origin.replace(/^http/,'ws')) + '/?docId=' + encodeURIComponent(dId) + '&token=' + encodeURIComponent(t);
+        const ws = new WebSocket(url);
+        wsRef.current = ws;
+        ws.onopen = ()=>{ setConnected(true); pushMsg('connected'); pending.current.forEach(m=>ws.send(JSON.stringify(m))); pending.current=[]; }
+        ws.onmessage = (evt)=>{
+          try {
+            const msg = JSON.parse(evt.data);
+            if (msg.type === 'init') {
+              const buf = Uint8Array.from(atob(msg.payload), c=>c.charCodeAt(0));
+              const doc = new Y.Doc();
+              Y.applyUpdate(doc, buf);
+              ydocRef.current = doc;
+              setupBinding(doc, ws, msg.clientId);
+            } else if (msg.type === 'update') {
+              const buf = Uint8Array.from(atob(msg.payload), c=>c.charCodeAt(0));
+              if (!ydocRef.current) pending.current.push({ type:'update', payload: msg.payload });
+              else Y.applyUpdate(ydocRef.current, buf);
+            } else if (msg.type === 'awareness') {
+              setPresence(prev => { const rest = prev.filter(p=>p.clientId!==msg.payload.clientId); return [...rest, msg.payload]; });
+            } else if (msg.type === 'history') {
+              pushMsg('history len=' + (msg.ops||[]).length);
+            } else if (msg.type === 'ack') { /* optional ack handling */ }
+            else if (msg.type === 'error') { pushMsg('server error: '+msg.msg) }
+          } catch(e){ console.error(e) }
+        };
+        ws.onclose = ()=>{ setConnected(false); pushMsg('disconnected, reconnecting in 2s'); setTimeout(()=>openWs(dId,t),2000); }
+      }
+
+      function setupBinding(doc, ws, clientId){
+        const ytext = doc.getText('shared');
+        if (textRef.current) textRef.current.value = ytext.toString();
+
+        // send updates to server
+        doc.on('update', updateBuf=>{
+          const payload = btoa(String.fromCharCode(...updateBuf));
+          const frame = { type:'update', payload };
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame)); else pending.current.push(frame);
+          const current = ytext.toString();
+          if (document.activeElement !== textRef.current) textRef.current.value = current;
+        });
+
+        // local textarea changes -> transact on ytext (optimistic local echo)
+        textRef.current.oninput = (ev) => {
+          doc.transact(()=>{ ytext.delete(0, ytext.length); ytext.insert(0, ev.target.value); });
+        };
+
+        // awareness (cursor/selection) throttled
+        let lastTs=0;
+        textRef.current.addEventListener('select', ()=> {
+          const now = Date.now();
+          if (now - lastTs < 100) return;
+          lastTs = now;
+          const s=textRef.current.selectionStart, e=textRef.current.selectionEnd;
+          const payload = { clientId, name: userName, cursor:{start:s,end:e}, color: colorFromId(clientId) };
+          const frame = { type:'awareness', payload };
+          if (ws.readyState===WebSocket.OPEN) ws.send(JSON.stringify(frame)); else pending.current.push(frame);
+        });
+
+        // initial presence announce
+        const announce = { type:'awareness', payload: { clientId, name: userName, cursor:{start:0,end:0}, color: colorFromId(clientId) } };
+        if (ws.readyState===WebSocket.OPEN) ws.send(JSON.stringify(announce)); else pending.current.push(announce);
+      }
+
+      function colorFromId(id){
+        const colors = ['#ef4444','#f97316','#f59e0b','#10b981','#3b82f6','#8b5cf6','#ec4899'];
+        let n=0; for(let i=0;i<id.length;i++) n = (n*31 + id.charCodeAt(i)) >>> 0;
+        return colors[n % colors.length];
+      }
+
+      return e('div', null,
+        e('header', null,
+          e('div', null, e('strong', null, 'Single-file Collab Editor')),
+          e('div', null,
+            e('input', { value:userName, onChange: (ev)=>setUserName(ev.target.value), placeholder:'Name', style:{marginRight:8} }),
+            connected ? e('button', {onClick:()=>{ wsRef.current && wsRef.current.close(); }}, 'Disconnect') :
+                        e('button', {onClick: createAndJoin}, 'Create & Join')
+          )
+        ),
+        e('main', null,
+          e('div', {id:'editor'},
+            e('h3', null, 'Shared document'),
+            e('textarea', { ref: textRef, placeholder:'Type here...' })
+          ),
+          e('aside', {id:'sidebar'},
+            e('h4', null, 'Presence'),
+            presence.map(p=> e('div', { key:p.clientId, className:'presence-item' },
+              e('div', null, e('strong', null, p.name || 'Anon')),
+              e('div', null, 'cursor: ' + (p.state && p.state.cursor ? (p.state.cursor.start + '-' + p.state.cursor.end) : '-')),
+              e('div', null, new Date(p.ts).toLocaleTimeString())
+            )),
+            e('h4', null, 'Log'),
+            (messages||[]).map((m,i)=> e('div',{key:i, style:{fontSize:12} }, new Date(m.ts).toLocaleTimeString() + ' - ' + m.text))
+          )
+        )
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(e(App));
+  })();
+  </script>
+</body>
+</html>`;
+}
